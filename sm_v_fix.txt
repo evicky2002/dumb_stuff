@@ -1,0 +1,97 @@
+The "Sink 400" error confirms that **Vector is successfully sending data**, but **ClickHouse is rejecting it**.
+
+This usually happens for two reasons:
+
+1. **Unknown Fields:** SuperMediator sends extra JSON fields (like `flowEndMilliseconds` or `vlanId`) that are not in your ClickHouse table. ClickHouse creates a "Bad Request" error if it sees a field it doesn't recognize.
+2. **Timestamp Mismatch:** You are converting the timestamp to a String (`"2026-..."`), but your database likely expects a Number (`UInt64`) or a different format.
+
+We need to fix the `vector.toml` to **strictly whitelist** only the columns we created and pass the timestamp correctly.
+
+### **Step 1: Apply the Fix (Strict Schema)**
+
+Run this code block. It replaces your Vector config with a "Sanitized" version that strips out all garbage fields before sending to ClickHouse.
+
+```bash
+sudo tee /etc/vector/vector.toml > /dev/null <<EOF
+[sources.yaf_stream]
+type = "stdin"
+decoding.codec = "json"
+
+[transforms.process_flows]
+type = "remap"
+inputs = ["yaf_stream"]
+source = '''
+  # 1. Handle Wrapper (Unwrap if inside "flows" array, otherwise use root)
+  . = .flows || .
+
+  # 2. Create a CLEAN object (Strict Whitelist)
+  # We construct a new event to ensure NO extra fields exist
+  new_event = {}
+
+  # --- Core Keys ---
+  new_event.sourceIPv4Address = to_string(.sourceIPv4Address) ?? "0.0.0.0"
+  new_event.destinationIPv4Address = to_string(.destinationIPv4Address) ?? "0.0.0.0"
+  
+  # --- Timestamp ---
+  # Pass the raw Integer from YAF. Do NOT format as string.
+  # ClickHouse DateTime64 handles integers automatically.
+  new_event.flowStartMilliseconds = to_int(.flowStartMilliseconds) ?? to_int(now()) 
+
+  # --- Metrics ---
+  new_event.sourceTransportPort = to_int(.sourceTransportPort) ?? 0
+  new_event.destinationTransportPort = to_int(.destinationTransportPort) ?? 0
+  new_event.protocolIdentifier = to_int(.protocolIdentifier) ?? 0
+  new_event.packetTotalCount = to_int(.packetTotalCount) ?? 0
+  new_event.octetTotalCount = to_int(.octetTotalCount) ?? 0
+  
+  # --- Metadata (Enrichment) ---
+  new_event.silkAppLabel = to_int(.silkAppLabel) ?? 0
+  
+  # Handle optional text fields (Null safety)
+  new_event.sslServerName = .sslServerName || ""
+  new_event.dns_domains = .dns_domains || []
+
+  # Replace the messy event with our clean one
+  . = new_event
+'''
+
+[sinks.clickhouse_out]
+type = "clickhouse"
+inputs = ["process_flows"]
+endpoint = "http://127.0.0.1:8123"
+database = "default"
+table = "flow_log"
+auth.strategy = "basic"
+auth.user = "default"
+auth.password = "admin@123"
+# This tells Vector to ignore fields in the config that aren't in the event
+skip_unknown_fields = true 
+EOF
+
+```
+
+### **Step 2: Restart the Pipe**
+
+Restart the mediator to load the new config.
+
+```bash
+sudo systemctl restart signalzero-mediator
+
+```
+
+### **Step 3: Verification**
+
+Wait 5 seconds, then check the logs. You should see "Healthcheck passed" and no more 400 errors.
+
+```bash
+# Check logs for success
+sudo journalctl -u signalzero-mediator -n 20 -f
+
+```
+
+*(If you see logs scrolling with `Healthcheck passed` or no errors, check the DB count immediately)*:
+
+```bash
+clickhouse-client --password admin@123 --query "SELECT count() FROM flow_log"
+
+```
